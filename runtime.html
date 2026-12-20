@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>LegaCross Web Runtime</title>
+<style>
+  body { background: #141418; color: #fff; font-family: Tahoma, sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+  #uploadBar { background: #262630; border: 1px solid #444; padding: 8px 14px; border-radius: 6px; margin-bottom: 10px; display: none; align-items: center; gap: 12px; }
+  .btn { background: #0066cc; color: #fff; padding: 6px 12px; border-radius: 4px; cursor: pointer; font-weight: bold; font-size: 13px; border: none; }
+  .btn:hover { background: #0052a3; }
+  input[type="file"] { display: none; }
+  canvas { border: 2px solid #444; background: #000; cursor: pointer; }
+  .hint { color: #888; font-size: 12px; margin-top: 8px; }
+</style>
+</head>
+<body>
+
+<div id="uploadBar">
+  <span id="uploadMsg" style="color: #ffcc00; font-size: 13px;">Файлы не найдены рядом с HTML:</span>
+  <label class="btn">
+    Загрузить файлы (script.lccs + ресурсы)
+    <input type="file" id="filePicker" multiple>
+  </label>
+</div>
+
+<canvas id="c" width="640" height="480"></canvas>
+<div class="hint">Клик мыши или Пробел / Enter — далее | Esc — Меню</div>
+
+<script>
+const c = document.getElementById('c');
+const ctx = c.getContext('2d');
+const W = 640, H = 480;
+
+let localFiles = {}, imgCache = {}, lines = [], ptr = 0;
+let fullText = "Поиск script.lccs...", visChars = fullText.length, charName = "SYSTEM";
+let choosing = false, cTexts = [], cTargets = [], hoverIdx = -1;
+let gameMenu = false, gameMenuTitle = "", menuBgImg = null;
+let bgFile = "", charFile = "none", musFile = "", bgImg = null, charImg = null;
+let vars = {}, stack = [], waitClick = false, menuOpen = false, status = "", stTimer = 0;
+let audio = new Audio(); audio.loop = true;
+
+const btnMenu = { x: 565, y: 10, w: 65, h: 26 };
+const mBtns = [
+  { t: "RESUME", y: 165, f: () => menuOpen = false },
+  { t: "SAVE GAME", y: 210, f: saveGame },
+  { t: "LOAD GAME", y: 255, f: loadGame },
+  { t: "RESTART", y: 300, f: restart }
+];
+
+function askUpload(reason) {
+  document.getElementById('uploadMsg').textContent = reason;
+  document.getElementById('uploadBar').style.display = 'flex';
+}
+
+function say(n, t) { charName = n; fullText = t; visChars = 0; }
+
+function cleanName(path) {
+  return path.split('\\').pop().split('/').pop().trim();
+}
+
+function processText(t) {
+  for (let k in vars) t = t.split("{" + k + "}").join(vars[k]);
+  return t;
+}
+
+function loadImg(rawName, trans) {
+  if (!rawName || rawName === "none") return Promise.resolve(null);
+  const name = cleanName(rawName);
+  const k = name + (trans ? "_t" : "_o");
+  if (imgCache[k]) return Promise.resolve(imgCache[k]);
+
+  const src = localFiles[name] ? localFiles[name] : name;
+  return new Promise(res => {
+    const img = new Image();
+    img.onload = () => {
+      if (!trans) { imgCache[k] = img; return res(img); }
+      const off = document.createElement('canvas');
+      off.width = img.width; off.height = img.height;
+      const octx = off.getContext('2d');
+      octx.drawImage(img, 0, 0);
+      try {
+        const d = octx.getImageData(0, 0, off.width, off.height);
+        for (let i = 0; i < d.data.length; i += 4) {
+          if (d.data[i] > 200 && d.data[i+2] > 200 && d.data[i+1] < 30) d.data[i+3] = 0;
+        }
+        octx.putImageData(d, 0, 0);
+        imgCache[k] = off; res(off);
+      } catch (e) { imgCache[k] = img; res(img); }
+    };
+    img.onerror = () => {
+      askUpload("Не найден файл: " + name + " (загрузите его вручную)");
+      res(null);
+    };
+    img.src = src;
+  });
+}
+
+function playMus(rawName) {
+  audio.pause(); audio.currentTime = 0;
+  if (!rawName) return;
+  const name = cleanName(rawName);
+  audio.src = localFiles[name] ? localFiles[name] : name;
+  audio.onerror = () => askUpload("Не найден звук: " + name);
+  audio.play().catch(() => {});
+}
+
+function parseVal(s) {
+  if (s.startsWith('"') && s.endsWith('"')) return s.slice(1, -1);
+  if (!isNaN(s) && s !== "") return parseInt(s, 10);
+  return vars[s] !== undefined ? vars[s] : s;
+}
+
+function evalCond(cond) {
+  const ops = [">=", "<=", "==", "!=", ">", "<"];
+  for (let op of ops) {
+    const i = cond.indexOf(op);
+    if (i > 0) {
+      const a = parseVal(cond.slice(0, i).trim()), b = parseVal(cond.slice(i + op.length).trim());
+      if (op === ">=") return a >= b; if (op === "<=") return a <= b;
+      if (op === "==") return a == b; if (op === "!=") return a != b;
+      if (op === ">") return a > b; if (op === "<") return a < b;
+    }
+  }
+  return false;
+}
+
+function skipBlock(openCh, closeCh, stopElse) {
+  let d = 1;
+  while (ptr < lines.length && d > 0) {
+    const ch = lines[ptr][0];
+    if (ch === openCh) d++;
+    else if (ch === closeCh) d--;
+    else if (stopElse && ch === ":" && d === 1) { ptr++; return; }
+    ptr++;
+  }
+}
+
+function run() {
+  waitClick = false;
+  let safe = 0;
+  while (ptr < lines.length) {
+    if (++safe > 5000) return say("SYSTEM", "Infinite loop!");
+    const cmd = lines[ptr++], op = cmd[0], arg = cmd.slice(1);
+
+    if (op === "^") { bgFile = arg; loadImg(arg, false).then(i => bgImg = i); }
+    else if (op === "&") { charFile = arg; loadImg(arg, true).then(i => charImg = i); }
+    else if (op === "~") { musFile = arg; playMus(arg); }
+    else if (op === "_") { musFile = ""; playMus(""); }
+    else if (op === "$") { const p = arg.split("="); if (p.length === 2) vars[p[0].trim()] = parseVal(p[1].trim()); }
+    else if (op === "+") { const p = arg.split("="); if (p.length === 2) vars[p[0].trim()] = (Number(vars[p[0].trim()]) || 0) + (parseInt(p[1], 10) || 0); }
+    else if (op === "%") { if (!evalCond(arg)) skipBlock("%", ";", true); }
+    else if (op === ":") { skipBlock("%", ";", false); }
+    else if (op === "*") { if (!evalCond(arg)) skipBlock("*", "/", false); }
+    else if (op === "/") {
+      let d = 1; ptr -= 2;
+      while (ptr >= 0 && d > 0) {
+        if (lines[ptr][0] === "/") d++; else if (lines[ptr][0] === "*") d--;
+        if (d > 0) ptr--;
+      }
+    }
+    else if (op === "(") { skipBlock("(", "=", false); }
+    else if (op === ")") { stack.push(ptr); ptr = parseInt(arg, 10) + 1; }
+    else if (op === "=") { if (stack.length > 0) ptr = stack.pop(); }
+    else if (op === "?") {
+      choosing = true; gameMenu = false; hoverIdx = -1; say("", ""); cTexts = []; cTargets = [];
+      while (ptr < lines.length && lines[ptr][0] === "-") {
+        const d = lines[ptr++].slice(1), p = d.lastIndexOf("|");
+        if (p > 0) { cTexts.push(processText(d.slice(0, p))); cTargets.push(parseInt(d.slice(p + 1), 10)); }
+      }
+      return;
+    }
+        else if (op === "[") {
+      gameMenu = true; choosing = false; hoverIdx = -1;
+      gameMenuTitle = processText(arg);
+      menuBgImg = null;
+      say("", ""); cTexts = []; cTargets = [];
+      while (ptr < lines.length) {
+        const mLine = lines[ptr++], mOp = mLine[0], mArg = mLine.slice(1);
+        if (mOp === "]") {
+          loadImg(mArg, false).then(i => { if (gameMenu) menuBgImg = i; });
+        } else if (mOp === "-") {
+          const p = mArg.lastIndexOf("|");
+          if (p > 0) { cTexts.push(processText(mArg.slice(0, p))); cTargets.push(parseInt(mArg.slice(p + 1), 10)); }
+        } else if (mOp === "}") {
+          break;
+        }
+      }
+      return;
+    }
+    else if (op === ">") { ptr = parseInt(arg, 10) + 1; }
+    else if (op === "@") {
+      const t = processText(arg);
+      const col = t.indexOf(": ");
+      if (col > 0) say(t.slice(0, col), t.slice(col + 2)); else say("", t);
+      waitClick = true; return;
+    }
+    else if (op === ".") { say("", ""); waitClick = true; return; }
+  }
+  say("", "Конец сценария. Нажмите для перезапуска.");
+}
+
+function restart() {
+  vars = {}; stack = []; choosing = false; gameMenu = false; menuBgImg = null; menuOpen = false; bgImg = null; charImg = null; playMus("");
+  ptr = (lines.length > 0 && lines[0][0] === "M") ? 1 : 0;
+  run();
+}
+
+function saveGame() {
+  localStorage.setItem("LCSave", JSON.stringify({ ptr, bgFile, charFile, musFile, vars }));
+  status = "SAVED!"; stTimer = 60;
+}
+
+function loadGame() {
+  const s = JSON.parse(localStorage.getItem("LCSave") || "null");
+  if (!s) { status = "NO SAVE!"; stTimer = 60; return; }
+  vars = s.vars || {}; stack = []; choosing = false; gameMenu = false; menuBgImg = null; menuOpen = false;
+  bgFile = s.bgFile || ""; charFile = s.charFile || "none"; musFile = s.musFile || "";
+  loadImg(bgFile, false).then(i => bgImg = i);
+  loadImg(charFile, true).then(i => charImg = i);
+  playMus(musFile);
+  ptr = s.ptr > 0 ? s.ptr - 1 : 0;
+  run();
+  status = "LOADED!"; stTimer = 60;
+}
+
+function getChoiceRect(i) {
+  const w = gameMenu ? 320 : 480;
+  const x = (W - w) / 2;
+  const h = 38, gap = 10;
+  const totalH = cTexts.length * h + (cTexts.length - 1) * gap;
+  const sy = (H - totalH) / 2 + (gameMenu && gameMenuTitle ? 25 : 0);
+  return { x: x, y: sy + i * (h + gap), w: w, h: h };
+}
+
+function loop() {
+  if (visChars < fullText.length) visChars = Math.min(fullText.length, visChars + 2);
+  if (stTimer > 0) stTimer--;
+
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
+  const activeBg = (gameMenu && menuBgImg) ? menuBgImg : bgImg;
+  if (activeBg) ctx.drawImage(activeBg, 0, 0, W, H);
+
+  if (!gameMenu && charImg) {
+    const cw = charImg.width < 200 ? charImg.width * 1.5 : charImg.width;
+    const ch = charImg.height < 250 ? charImg.height * 1.5 : charImg.height;
+    ctx.drawImage(charImg, (W - cw) / 2, 370 - ch, cw, ch);
+  }
+
+  if (choosing || gameMenu) {
+    if (gameMenu && gameMenuTitle && cTexts.length > 0) {
+      const first = getChoiceRect(0);
+      ctx.font = "bold 26px Tahoma";
+      const tw = ctx.measureText(gameMenuTitle).width;
+      const tx = (W - tw) / 2;
+      const ty = first.y - 28;
+      ctx.fillStyle = "#000"; ctx.fillText(gameMenuTitle, tx + 2, ty + 2);
+      ctx.fillStyle = "#fff"; ctx.fillText(gameMenuTitle, tx, ty);
+    }
+
+    for (let i = 0; i < cTexts.length; i++) {
+      const r = getChoiceRect(i);
+      const t = cTexts[i];
+      ctx.fillStyle = i === hoverIdx ? "#005ab4" : "#0a1464";
+      ctx.fillRect(r.x, r.y, r.w, r.h);
+      ctx.strokeStyle = i === hoverIdx ? "#ff0" : "#fff";
+      ctx.strokeRect(r.x, r.y, r.w, r.h);
+      ctx.font = "bold 15px Tahoma";
+      if (gameMenu) {
+        ctx.fillStyle = i === hoverIdx ? "#ff0" : "#fff";
+        ctx.fillText(t, r.x + (r.w - ctx.measureText(t).width) / 2, r.y + 24);
+      } else {
+        ctx.fillStyle = "#ff0";
+        ctx.fillText(t, r.x + 14, r.y + 24);
+      }
+    }
+  } else {
+    ctx.fillStyle = "rgba(0,0,0,0.8)"; ctx.fillRect(0, 350, W, 130);
+    ctx.strokeStyle = "#fff"; ctx.strokeRect(0, 350, W, 130);
+    if (charName) { ctx.fillStyle = "#ff0"; ctx.font = "bold 17px Tahoma"; ctx.fillText(charName, 20, 376); }
+    if (fullText) {
+      ctx.fillStyle = "#fff"; ctx.font = "16px Tahoma";
+      const words = fullText.slice(0, visChars).split(" ");
+      let line = "", y = 404;
+      for (let w of words) {
+        if (ctx.measureText(line + w).width > 600 && line) { ctx.fillText(line, 20, y); line = w + " "; y += 22; }
+        else line += w + " ";
+      }
+      ctx.fillText(line, 20, y);
+    }
+    if (visChars >= fullText.length && waitClick) { ctx.fillStyle = "#ff0"; ctx.fillText(">>", 605, 465); }
+  }
+
+  if (!menuOpen && !gameMenu) {
+    ctx.fillStyle = "#333"; ctx.fillRect(btnMenu.x, btnMenu.y, btnMenu.w, btnMenu.h);
+    ctx.strokeStyle = "#fff"; ctx.strokeRect(btnMenu.x, btnMenu.y, btnMenu.w, btnMenu.h);
+    ctx.fillStyle = "#fff"; ctx.font = "bold 13px Tahoma"; ctx.fillText("MENU", 577, 28);
+  } else if (menuOpen) {
+    ctx.fillStyle = "rgba(0,0,0,0.7)"; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#c0c0c0"; ctx.fillRect(190, 120, 260, 240);
+    ctx.fillStyle = "#000080"; ctx.fillRect(190, 120, 260, 28);
+    ctx.fillStyle = "#fff"; ctx.font = "bold 13px Tahoma"; ctx.fillText("SYSTEM MENU", 200, 139);
+    mBtns.forEach(b => {
+      ctx.fillStyle = "#606060"; ctx.fillRect(220, b.y, 200, 36);
+      ctx.strokeStyle = "#fff"; ctx.strokeRect(220, b.y, 200, 36);
+      ctx.fillStyle = "#fff"; ctx.fillText(b.t, 320 - ctx.measureText(b.t).width / 2, b.y + 23);
+    });
+  }
+  if (stTimer > 0) {
+    ctx.fillStyle = "#000"; ctx.fillRect(220, 15, 200, 28);
+    ctx.fillStyle = "#0f0"; ctx.fillText(status, 270, 34);
+  }
+  requestAnimationFrame(loop);
+}
+
+c.onmousemove = e => {
+  if (!choosing && !gameMenu) return;
+  const r = c.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+  hoverIdx = cTexts.findIndex((_, i) => {
+    const b = getChoiceRect(i);
+    return mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h;
+  });
+};
+
+c.onmousedown = e => {
+  const r = c.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+  if (menuOpen) {
+    mBtns.forEach(b => { if (mx >= 220 && mx <= 420 && my >= b.y && my <= b.y + 36) b.f(); });
+    return;
+  }
+  if (!gameMenu && mx >= btnMenu.x && mx <= btnMenu.x + btnMenu.w && my >= btnMenu.y && my <= btnMenu.y + btnMenu.h) { menuOpen = true; return; }
+  if (choosing || gameMenu) {
+    cTargets.forEach((t, i) => {
+      const b = getChoiceRect(i);
+      if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) {
+        ptr = t + 1;
+        choosing = false;
+        gameMenu = false
+        menuBgImg = null;
+        run();
+      }
+    });
+  } else {
+    if (lines.length === 0) return;
+    if (visChars < fullText.length) visChars = fullText.length;
+    else if (waitClick) { waitClick = false; run(); }
+    else if (ptr >= lines.length) restart();
+  }
+};
+
+window.onkeydown = e => {
+  if (e.code === "Escape" && !gameMenu) menuOpen = !menuOpen;
+  else if (!menuOpen && !choosing && !gameMenu && (e.code === "Space" || e.code === "Enter")) c.onmousedown({ clientX: 0, clientY: 0 });
+};
+function loadScriptText(txt) {
+  const arr = txt.replace(/^\uFEFF/, "").split(/\r?\n/).filter(l => l.length > 0);
+  if (arr.length === 0 || arr[0].trim() !== "LCMC1") {
+    say("SYSTEM", "ОШИБКА: Неверный формат файла .lccs!");
+    visChars = fullText.length;
+    return;
+  }
+  lines = arr.slice(1);
+  restart();
+}
+
+document.getElementById('filePicker').onchange = e => {
+  const files = e.target.files;
+  if (!files || files.length === 0) return;
+  let scriptFile = null;
+  for (let f of files) {
+    localFiles[f.name] = URL.createObjectURL(f);
+    if (f.name.toLowerCase().endsWith('.lccs')) scriptFile = f;
+  }
+  imgCache = {};
+  if (scriptFile) {
+    const reader = new FileReader();
+    reader.onload = ev => loadScriptText(ev.target.result);
+    reader.readAsText(scriptFile, 'UTF-8');
+  } else if (lines.length > 0) {
+    if (bgFile) loadImg(bgFile, false).then(i => bgImg = i);
+    if (charFile !== "none") loadImg(charFile, true).then(i => charImg = i);
+    if (musFile) playMus(musFile);
+    status = "ASSETS UPDATED!"; stTimer = 60;
+  } else {
+    askUpload("Вы не выбрали файл script.lccs!");
+  }
+};
+
+requestAnimationFrame(loop);
+fetch("script.lccs?t=" + Date.now())
+  .then(r => { if (!r.ok) throw new Error("script.lccs не найден"); return r.text(); })
+  .then(txt => loadScriptText(txt))
+  .catch(() => {
+    askUpload("script.lccs не найден рядом с HTML (или заблокирован браузером):");
+    say("SYSTEM", "Нажмите синюю кнопку выше и выберите script.lccs вместе с картинками и звуками.");
+    visChars = fullText.length;
+  });
+</script>
+</body>
+</html>

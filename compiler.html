@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>LegaCross Web Compiler (.lcc -> .lccs)</title>
+<style>
+  body { background: #1e1e24; color: #eee; font-family: Tahoma, sans-serif; margin: 0; padding: 20px; display: flex; flex-direction: column; align-items: center; }
+  .box { width: 100%; max-width: 800px; background: #2b2b33; padding: 20px; border-radius: 6px; box-shadow: 0 4px 12px rgba(0,0,0,0.5); }
+  h2 { margin-top: 0; color: #4da6ff; border-bottom: 1px solid #444; padding-bottom: 10px; }
+  textarea { width: 100%; height: 260px; background: #121216; color: #a8ff60; border: 1px solid #555; padding: 10px; font-family: Consolas, monospace; font-size: 14px; box-sizing: border-box; resize: vertical; }
+  .controls { display: flex; gap: 10px; margin: 12px 0; flex-wrap: wrap; }
+  button, .file-label { background: #0066cc; color: white; border: none; padding: 10px 16px; cursor: pointer; font-weight: bold; border-radius: 4px; font-size: 13px; }
+  button:hover, .file-label:hover { background: #0052a3; }
+  button.green { background: #28a745; }
+  button.green:hover { background: #218838; }
+  input[type="file"] { display: none; }
+  #log { background: #000; color: #0f0; font-family: Consolas, monospace; padding: 10px; height: 110px; overflow-y: auto; border: 1px solid #444; font-size: 13px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div class="box">
+  <h2>LegaCross Web Compiler (.lcc &rarr; .lccs)</h2>
+  <div class="controls">
+    <label class="file-label">Открыть .lcc файл<input type="file" id="fileInput" accept=".lcc,.txt"></label>
+    <button class="green" onclick="compileAndDownload()">Скомпилировать и скачать .lccs</button>
+  </div>
+  <textarea id="sourceCode" placeholder="Вставьте сюда код сценария .lcc..."># Пример сценария LegaCross с игровым меню
+MODE VN
+
+LABEL main_menu
+MENU Главное меню
+MENUBG menu_bg.png
+- Начать игру -> start
+- Об авторах -> credits
+ENDMENU
+
+LABEL start
+SET name = "Алекс"
+SAY {name}: Привет! Веб-компилятор работает отлично!
+CHOICE
+- Продолжить -> next
+- В главное меню -> main_menu
+
+LABEL next
+SAY Вы выбрали продолжение.
+GOTO end
+
+LABEL credits
+SAY Игра создана на движке LegaCross.
+GOTO main_menu
+
+LABEL end
+WAIT</textarea>
+  <p style="margin: 10px 0 5px; font-size: 13px; color: #aaa;">Лог компиляции:</p>
+  <div id="log">Готов к работе.</div>
+</div>
+
+<script>
+document.getElementById('fileInput').addEventListener('change', function(e) {
+  const file = e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = function(evt) {
+    document.getElementById('sourceCode').value = evt.target.result;
+    log('Загружен файл: ' + file.name);
+  };
+  reader.readAsText(file, 'UTF-8');
+});
+
+function log(msg, isErr = false) {
+  const el = document.getElementById('log');
+  el.style.color = isErr ? '#ff5555' : '#00ff00';
+  el.textContent += msg + '\n';
+  el.scrollTop = el.scrollHeight;
+}
+
+function compileAndDownload() {
+  const logEl = document.getElementById('log');
+  logEl.textContent = '';
+  const text = document.getElementById('sourceCode').value;
+  const lines = text.split(/\r?\n/);
+
+  const rawLines = [];
+  const labels = {};
+  const funcs = {};
+
+  try {
+    // Проход 1: очистка и индексация меток/функций
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+
+      const currentIndex = rawLines.length;
+      if (trimmed.startsWith('LABEL ')) {
+        const name = trimmed.substring(6).trim();
+        if (labels[name] !== undefined) throw new Error('Дубликат LABEL: ' + name);
+        labels[name] = currentIndex;
+        rawLines.push('!');
+      } else if (trimmed.startsWith('FUNC ')) {
+        const name = trimmed.substring(5).trim();
+        if (funcs[name] !== undefined) throw new Error('Дубликат FUNC: ' + name);
+        funcs[name] = currentIndex;
+        rawLines.push('(');
+      } else {
+        rawLines.push(trimmed);
+      }
+    }
+
+    // Проход 2: токенизация
+    const compiled = ['LCMC1'];
+    let inMenu = false;
+    let menuItemsCount = 0;
+
+    for (let i = 0; i < rawLines.length; i++) {
+      const cmd = rawLines[i];
+      if (cmd === '!' || cmd === '(') compiled.push(cmd);
+      else if (cmd.startsWith('MODE ')) compiled.push('M' + cmd.substring(5).trim());
+      else if (cmd.startsWith('BG ')) compiled.push('^' + cmd.substring(3).trim());
+      else if (cmd.startsWith('CHAR ')) compiled.push('&' + cmd.substring(5).trim());
+      else if (cmd.startsWith('MUSIC ')) compiled.push('~' + cmd.substring(6).trim());
+      else if (cmd === 'STOPMUSIC') compiled.push('_');
+      else if (cmd.startsWith('SET ')) compiled.push('$' + cmd.substring(4).trim());
+      else if (cmd.startsWith('ADD ')) compiled.push('+' + cmd.substring(4).trim());
+      else if (cmd.startsWith('IF ')) compiled.push('%' + cmd.substring(3).trim());
+      else if (cmd === 'ELSE') compiled.push(':');
+      else if (cmd === 'ENDIF') compiled.push(';');
+      else if (cmd.startsWith('WHILE ')) compiled.push('*' + cmd.substring(6).trim());
+      else if (cmd === 'ENDWHILE') compiled.push('/');
+      else if (cmd.startsWith('CALL ')) {
+        const fn = cmd.substring(5).trim();
+        if (funcs[fn] === undefined) throw new Error('Неизвестная FUNC: ' + fn);
+        compiled.push(')' + funcs[fn]);
+      }
+      else if (cmd === 'RETURN') compiled.push('=');
+      else if (cmd === 'CHOICE') compiled.push('?');
+      else if (cmd === 'MENU' || cmd.startsWith('MENU ')) {
+        if (inMenu) throw new Error('Вложенный MENU не допускается. Закройте предыдущий через ENDMENU.');
+        inMenu = true;
+        menuItemsCount = 0;
+        const menuTitle = cmd.length > 4 ? cmd.substring(5).trim() : '';
+        compiled.push('[' + menuTitle);
+      }
+      else if (cmd.startsWith('MENUBG ')) {
+        if (!inMenu) throw new Error('MENUBG можно использовать только внутри блока MENU.');
+        compiled.push(']' + cmd.substring(7).trim());
+      }
+      else if (cmd === 'ENDMENU') {
+        if (!inMenu) throw new Error('ENDMENU без открывающего MENU.');
+        if (menuItemsCount === 0) throw new Error('MENU должен содержать хотя бы один пункт (- Текст -> МЕТКА).');
+        inMenu = false;
+        compiled.push('}');
+      }
+      else if (cmd.startsWith('- ')) {
+        const choice = cmd.substring(2);
+        const arrow = choice.indexOf('->');
+        if (arrow <= 0) throw new Error('Неверный синтаксис пункта: ' + cmd);
+        const txt = choice.substring(0, arrow).trim();
+        const lbl = choice.substring(arrow + 2).trim();
+        if (labels[lbl] === undefined) throw new Error('Неизвестная LABEL в пункте: ' + lbl);
+        if (inMenu) menuItemsCount++;
+        compiled.push('-' + txt + '|' + labels[lbl]);
+      }
+      else if (cmd.startsWith('GOTO ')) {
+        const lbl = cmd.substring(5).trim();
+        if (labels[lbl] === undefined) throw new Error('Неизвестная LABEL: ' + lbl);
+        compiled.push('>' + labels[lbl]);
+      }
+      else if (cmd.startsWith('SAY ')) compiled.push('@' + cmd.substring(4));
+      else if (cmd === 'WAIT') compiled.push('.');
+      else log('ПРЕДУПРЕЖДЕНИЕ: Неизвестная команда пропущена -> ' + cmd);
+    }
+
+    if (inMenu) throw new Error('Незакрытый блок MENU. Отсутствует ENDMENU.');
+
+    log(`УСПЕШНО! Строк кода: ${compiled.length - 1}, Меток: ${Object.keys(labels).length}, Функций: ${Object.keys(funcs).length}`);
+
+    const blob = new Blob([compiled.join('\n')], { type: 'text/plain;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'script.lccs';
+    a.click();
+  } catch (e) {
+    log('ОШИБКА КОМПИЛЯЦИИ: ' + e.message, true);
+  }
+}
+</script>
+</body>
+</html>
